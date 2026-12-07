@@ -737,7 +737,20 @@ impl ImageFile {
             ));
         }
 
-        let data_file: Arc<dyn VirtualFile> = if let Some(packed) =
+        let page_upper = if crate::packed_upper::memory_upper_path(Path::new(&upper.data)) {
+            let path = std::path::PathBuf::from(&upper.data);
+            tokio::task::spawn_blocking(move || crate::page_upper::PageUpper::open(&path, false))
+                .await??
+        } else {
+            None
+        };
+        let data_file: Arc<dyn VirtualFile> = if let Some(pages) = page_upper {
+            ensure!(
+                read_only_upper,
+                "page upper is only supported on transient read-only memory devices"
+            );
+            Arc::new(pages)
+        } else if let Some(packed) =
             crate::packed_upper::PackedUpper::open(Path::new(&upper.data), false)?
         {
             ensure!(

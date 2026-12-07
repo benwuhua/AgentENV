@@ -137,7 +137,7 @@ impl Store {
         }
         Ok(dst)
     }
-    fn update(&self, ranges: Vec<(u64, usize)>, data: Vec<u8>) -> Result<()> {
+    fn update(&self, ranges: Vec<(u64, usize)>, data: &[u8]) -> Result<()> {
         use std::collections::BTreeMap;
         let mut edits: BTreeMap<u64, Vec<(usize, usize, usize)>> = BTreeMap::new();
         let mut source = 0;
@@ -217,6 +217,14 @@ impl Store {
         Ok(())
     }
 }
+pub(crate) fn memory_upper_path(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == "upper.data")
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == "mem_overlaybd")
+}
+
 impl PackedUpper {
     pub fn exists(path: &Path) -> bool {
         path.with_extension("packed-map").is_file()
@@ -229,13 +237,7 @@ impl PackedUpper {
         )
     }
     fn open_with_mode(path: &Path, writer: bool, mode: &str) -> Result<Option<Self>> {
-        if path.file_name().and_then(|s| s.to_str()) != Some("upper.data")
-            || path
-                .parent()
-                .and_then(Path::file_name)
-                .and_then(|s| s.to_str())
-                != Some("mem_overlaybd")
-        {
+        if !memory_upper_path(path) {
             return Ok(None);
         }
         let map_path = path.with_extension("packed-map");
@@ -285,10 +287,15 @@ impl PackedUpper {
             }),
         }))
     }
-    pub async fn write_ranges(&self, ranges: Vec<(u64, usize)>, buf: &[u8]) -> Result<()> {
+    pub async fn write_ranges(&self, ranges: Vec<(u64, usize)>, data: Vec<u8>) -> Result<Vec<u8>> {
         let store = Arc::clone(&self.store);
-        let data = buf.to_vec();
-        tokio::task::spawn_blocking(move || store.update(ranges, data)).await?
+        tokio::task::spawn_blocking(move || {
+            let size: usize = ranges.iter().map(|r| r.1).sum();
+            let valid = data.get(..size).context("short dirty-memory batch")?;
+            store.update(ranges, valid)?;
+            Ok(data)
+        })
+        .await?
     }
 }
 #[async_trait]
@@ -354,7 +361,7 @@ mod tests {
         writer
             .write_ranges(
                 vec![(0, 4096), (CHUNK as u64, CHUNK)],
-                &[&[31; 4096][..], &random[..]].concat(),
+                [&[31; 4096][..], &random[..]].concat(),
             )
             .await?;
         expected[..4096].fill(31);
@@ -366,10 +373,10 @@ mod tests {
             expected
         );
         writer
-            .write_ranges(vec![(CHUNK as u64 - 4096, 8192)], &[0x5a; 8192])
+            .write_ranges(vec![(CHUNK as u64 - 4096, 8192)], vec![0x5a; 8192])
             .await?;
         expected[CHUNK - 4096..CHUNK + 4096].fill(0x5a);
-        writer.write_ranges(vec![(0, 4096)], &[0; 4096]).await?;
+        writer.write_ranges(vec![(0, 4096)], vec![0; 4096]).await?;
         expected[..4096].fill(0);
         drop(writer);
         let reopened = PackedUpper::open(&path, false)?.unwrap();
