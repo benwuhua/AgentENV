@@ -33,6 +33,11 @@ pub(super) async fn commit_memory_upper(
     compute_digest: bool,
 ) -> SandboxCaptureResult<()> {
     let path = PathBuf::from(&image.upper.data);
+    if overlaybd::packed_upper::PackedUpper::exists(&path) {
+        return Err(SandboxCaptureError::recoverable(anyhow::anyhow!(
+            "packed upper is a transient pause/resume benchmark, durable capture is unsupported"
+        )));
+    }
     let file: Arc<dyn VirtualFile> =
         Arc::new(LocalFile::open_rw(&path, false).context("open paused memory upper")?);
     let index: Arc<dyn VirtualFile> =
