@@ -737,7 +737,15 @@ impl ImageFile {
             ));
         }
 
-        let data_file: Arc<dyn VirtualFile> = if read_only_upper {
+        let data_file: Arc<dyn VirtualFile> = if let Some(packed) =
+            crate::packed_upper::PackedUpper::open(Path::new(&upper.data), false)?
+        {
+            ensure!(
+                read_only_upper,
+                "packed upper is only supported on transient read-only memory devices"
+            );
+            Arc::new(packed)
+        } else if read_only_upper {
             Arc::new(LocalFile::open_ro(&upper.data)?)
         } else {
             Arc::new(
