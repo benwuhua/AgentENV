@@ -335,20 +335,30 @@ struct MemoryCopyRange {
     len: usize,
 }
 
+enum TransientUpper {
+    Pages(overlaybd::page_upper::PageUpper),
+    Packed(overlaybd::packed_upper::PackedUpper),
+}
+impl TransientUpper {
+    fn open(path: &Path) -> Result<Option<Self>> {
+        if let Some(p) = overlaybd::page_upper::PageUpper::open(path, true)? {
+            return Ok(Some(Self::Pages(p)));
+        }
+        Ok(overlaybd::packed_upper::PackedUpper::open(path, true)?.map(Self::Packed))
+    }
+}
 async fn write_memory_batch(
     file: &LocalFile,
-    packed: Option<&overlaybd::packed_upper::PackedUpper>,
+    upper: Option<&TransientUpper>,
     batch: &[MemoryCopyRange],
-    buffer: &[u8],
-) -> Result<()> {
-    if let Some(store) = packed {
-        let len = batch.iter().map(|range| range.len).sum::<usize>();
-        let valid = buffer.get(..len).context("short dirty-memory batch")?;
-        let ranges = batch
-            .iter()
-            .map(|range| (range.file_offset, range.len))
-            .collect();
-        return store.write_ranges(ranges, valid).await;
+    buffer: Vec<u8>,
+) -> Result<Vec<u8>> {
+    if let Some(store) = upper {
+        let ranges = batch.iter().map(|r| (r.file_offset, r.len)).collect();
+        return match store {
+            TransientUpper::Pages(p) => p.write_ranges(ranges, buffer).await,
+            TransientUpper::Packed(p) => p.write_ranges(ranges, buffer).await,
+        };
     }
     let mut offset = 0;
     let mut ranges = batch.iter().peekable();
@@ -369,7 +379,7 @@ async fn write_memory_batch(
         .with_context(|| format!("write dirty memory at image offset {}", range.file_offset))?;
         offset += len;
     }
-    Ok(())
+    Ok(buffer)
 }
 
 /// Copy dirty pages through two owned buffers: read the next batch on a
@@ -439,19 +449,29 @@ async fn write_dirty_memory_to_sparse_upper(
     let file = LocalFile::open_rw(upper_path, false)
         .with_context(|| format!("open sparse memory upper {}", upper_path.display()))
         .map_err(SandboxCaptureError::recoverable)?;
-    let packed = overlaybd::packed_upper::PackedUpper::open(upper_path, true)
+    let path = upper_path.to_owned();
+    let packed = tokio::task::spawn_blocking(move || TransientUpper::open(&path))
+        .await
+        .context("join memory upper open")
+        .and_then(|v| v)
         .map_err(SandboxCaptureError::recoverable)?;
+    let reclaim = || {
+        if let Some(TransientUpper::Pages(p)) = &packed {
+            p.schedule_gc();
+        }
+    };
     if buffer_size == FIRECRACKER_DIRTY_PAGE_SIZE as usize {
         let mut buffer = vec![0; buffer_size];
         ProcessVmReader::new(firecracker_pid)
             .read_exact_remote(first[0].host_address, &mut buffer)
             .map_err(SandboxCaptureError::recoverable)?;
-        write_memory_batch(&file, packed.as_ref(), &first, &buffer)
+        write_memory_batch(&file, packed.as_ref(), &first, buffer)
             .await
             .map_err(SandboxCaptureError::terminal)?;
         checkpoint_sparse_index(&upper_path.with_extension("index"), sparse_ranges)
             .await
             .map_err(SandboxCaptureError::terminal)?;
+        reclaim();
         return Ok(());
     }
     let read_batch = |batch: Vec<MemoryCopyRange>, mut buffer: Vec<u8>| {
@@ -488,23 +508,23 @@ async fn write_dirty_memory_to_sparse_upper(
     while let Some(next) = next_batch() {
         let pending = read_batch(next, spare);
         let (written, read) = tokio::join!(
-            write_memory_batch(&file, packed.as_ref(), &batch, &buffer),
+            write_memory_batch(&file, packed.as_ref(), &batch, buffer),
             pending
         );
-        written.map_err(SandboxCaptureError::terminal)?;
+        spare = written.map_err(SandboxCaptureError::terminal)?;
         let next = read
             .context("join dirty-memory read")
             .and_then(|result| result)
             .map_err(SandboxCaptureError::terminal)?;
-        spare = buffer;
         (batch, buffer) = next;
     }
-    write_memory_batch(&file, packed.as_ref(), &batch, &buffer)
+    write_memory_batch(&file, packed.as_ref(), &batch, buffer)
         .await
         .map_err(SandboxCaptureError::terminal)?;
     checkpoint_sparse_index(&upper_path.with_extension("index"), sparse_ranges)
         .await
         .map_err(SandboxCaptureError::terminal)?;
+    reclaim();
     Ok(())
 }
 

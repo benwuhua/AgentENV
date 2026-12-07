@@ -33,7 +33,9 @@ pub(super) async fn commit_memory_upper(
     compute_digest: bool,
 ) -> SandboxCaptureResult<()> {
     let path = PathBuf::from(&image.upper.data);
-    if overlaybd::packed_upper::PackedUpper::exists(&path) {
+    if overlaybd::packed_upper::PackedUpper::exists(&path)
+        || overlaybd::page_upper::PageUpper::exists(&path)
+    {
         return Err(SandboxCaptureError::recoverable(anyhow::anyhow!(
             "packed upper is a transient pause/resume benchmark, durable capture is unsupported"
         )));
