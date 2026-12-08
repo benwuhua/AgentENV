@@ -178,6 +178,7 @@ impl SandboxPersister for DisabledSandboxPersister {
 }
 
 async fn retire_artifacts(root: &Path) -> PersistenceResult<()> {
+    overlaybd::page_upper::PageUpper::evict_under(root);
     let retired = root.with_file_name(format!(".retired-{}", uuid::Uuid::now_v7()));
     match tokio::fs::rename(root, &retired).await {
         Ok(()) => {

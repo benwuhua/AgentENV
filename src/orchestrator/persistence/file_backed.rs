@@ -172,6 +172,7 @@ impl FileBackedSandboxPersister {
     }
 
     async fn remove_artifact_root(path: &Path) -> PersistenceResult<()> {
+        overlaybd::page_upper::PageUpper::evict_under(path);
         match fs::remove_dir_all(path).await {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),

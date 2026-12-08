@@ -1528,6 +1528,7 @@ impl FirecrackerSandbox {
     ///
     /// Removes the directory contents so the caller isn't left with a partially-written snapshot.
     async fn cleanup_failed_snapshot_dir(path: &Path) {
+        overlaybd::page_upper::PageUpper::evict_under(path);
         match tokio::fs::remove_dir_all(path).await {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -2689,6 +2690,7 @@ impl FirecrackerSandbox {
                 .await?
         } else {
             if matches!(self.launch, LaunchMode::Snapshot(_)) {
+                overlaybd::page_upper::PageUpper::evict_under(request.runtime_dir);
                 match tokio::fs::remove_dir_all(request.runtime_dir).await {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
