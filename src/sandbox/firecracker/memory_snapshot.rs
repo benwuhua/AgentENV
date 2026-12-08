@@ -20,6 +20,7 @@ use overlaybd::config::{load_image_config, OverlaybdCompactOutput, UpperConfig, 
 use overlaybd::index::{Segment, SegmentMapping};
 use overlaybd::index_file::{checkpoint_sparse_index, open_file_rw};
 use overlaybd::layer::{export_sparse_layer, LayerFile};
+use overlaybd::page_upper::PageUpper;
 use overlaybd::virtual_file::VirtualFile;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -337,9 +338,14 @@ struct MemoryCopyRange {
 
 async fn write_memory_batch(
     file: &LocalFile,
+    upper: Option<&PageUpper>,
     batch: &[MemoryCopyRange],
-    buffer: &[u8],
-) -> Result<()> {
+    buffer: Vec<u8>,
+) -> Result<Vec<u8>> {
+    if let Some(upper) = upper {
+        let ranges = batch.iter().map(|r| (r.file_offset, r.len)).collect();
+        return upper.write_ranges(ranges, buffer).await;
+    }
     let mut offset = 0;
     let mut ranges = batch.iter().peekable();
     while let Some(range) = ranges.next() {
@@ -359,7 +365,7 @@ async fn write_memory_batch(
         .with_context(|| format!("write dirty memory at image offset {}", range.file_offset))?;
         offset += len;
     }
-    Ok(())
+    Ok(buffer)
 }
 
 /// Copy dirty pages through two owned buffers: read the next batch on a
@@ -429,17 +435,29 @@ async fn write_dirty_memory_to_sparse_upper(
     let file = LocalFile::open_rw(upper_path, false)
         .with_context(|| format!("open sparse memory upper {}", upper_path.display()))
         .map_err(SandboxCaptureError::recoverable)?;
+    let path = upper_path.to_owned();
+    let page_upper = tokio::task::spawn_blocking(move || PageUpper::open_writer(&path))
+        .await
+        .context("join memory upper open")
+        .and_then(|v| v)
+        .map_err(SandboxCaptureError::recoverable)?;
+    let reclaim = || {
+        if let Some(upper) = &page_upper {
+            upper.schedule_gc();
+        }
+    };
     if buffer_size == FIRECRACKER_DIRTY_PAGE_SIZE as usize {
         let mut buffer = vec![0; buffer_size];
         ProcessVmReader::new(firecracker_pid)
             .read_exact_remote(first[0].host_address, &mut buffer)
             .map_err(SandboxCaptureError::recoverable)?;
-        write_memory_batch(&file, &first, &buffer)
+        write_memory_batch(&file, page_upper.as_deref(), &first, buffer)
             .await
             .map_err(SandboxCaptureError::terminal)?;
         checkpoint_sparse_index(&upper_path.with_extension("index"), sparse_ranges)
             .await
             .map_err(SandboxCaptureError::terminal)?;
+        reclaim();
         return Ok(());
     }
     let read_batch = |batch: Vec<MemoryCopyRange>, mut buffer: Vec<u8>| {
@@ -475,21 +493,24 @@ async fn write_dirty_memory_to_sparse_upper(
     let mut spare = Vec::new();
     while let Some(next) = next_batch() {
         let pending = read_batch(next, spare);
-        let (written, read) = tokio::join!(write_memory_batch(&file, &batch, &buffer), pending);
-        written.map_err(SandboxCaptureError::terminal)?;
+        let (written, read) = tokio::join!(
+            write_memory_batch(&file, page_upper.as_deref(), &batch, buffer),
+            pending
+        );
+        spare = written.map_err(SandboxCaptureError::terminal)?;
         let next = read
             .context("join dirty-memory read")
             .and_then(|result| result)
             .map_err(SandboxCaptureError::terminal)?;
-        spare = buffer;
         (batch, buffer) = next;
     }
-    write_memory_batch(&file, &batch, &buffer)
+    write_memory_batch(&file, page_upper.as_deref(), &batch, buffer)
         .await
         .map_err(SandboxCaptureError::terminal)?;
     checkpoint_sparse_index(&upper_path.with_extension("index"), sparse_ranges)
         .await
         .map_err(SandboxCaptureError::terminal)?;
+    reclaim();
     Ok(())
 }
 

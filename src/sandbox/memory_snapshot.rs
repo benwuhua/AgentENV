@@ -33,6 +33,11 @@ pub(super) async fn commit_memory_upper(
     compute_digest: bool,
 ) -> SandboxCaptureResult<()> {
     let path = PathBuf::from(&image.upper.data);
+    if overlaybd::page_upper::PageUpper::exists(&path) {
+        return Err(SandboxCaptureError::recoverable(anyhow::anyhow!(
+            "durable capture is unsupported for a transient page-lz4 memory upper"
+        )));
+    }
     let file: Arc<dyn VirtualFile> =
         Arc::new(LocalFile::open_rw(&path, false).context("open paused memory upper")?);
     let index: Arc<dyn VirtualFile> =
