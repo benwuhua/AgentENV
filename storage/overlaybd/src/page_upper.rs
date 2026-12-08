@@ -1,20 +1,21 @@
 //! Page-granular, append-only storage for a transient Firecracker memory upper.
 //! The sparse LSMT index still decides which pages shadow the immutable template.
-//! Server and ublk-daemon map the same sparse index; a fresh flock description
-//! guards each transaction, including the complete pread/decode of a reader.
+//! Readers sharing an open file description hold its flock through payload pread and decode.
+#![allow(clippy::chunks_exact_to_as_chunks)] // Keep RC1's slice-based page loops.
 use crate::{backend::local::LocalFile, virtual_file::VirtualFile};
 use anyhow::{bail, ensure, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
+use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Error, ErrorKind};
 use std::mem::size_of;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use tokio::sync::Semaphore;
 
 const PAGE: usize = 4096;
@@ -108,23 +109,40 @@ impl Drop for Mapping {
         }
     }
 }
-fn lock(file: &File, exclusive: bool) -> Result<File> {
-    // dup/try_clone would share the flock owner. Re-open this exact inode,
-    // also safe when a sandbox is unlinked while its background GC finishes.
-    let guard = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-    let op = if exclusive {
-        libc::LOCK_EX
-    } else {
-        libc::LOCK_SH
-    };
+fn flock(file: &File, op: libc::c_int) -> std::io::Result<()> {
     loop {
-        if unsafe { libc::flock(guard.as_raw_fd(), op) } == 0 {
-            return Ok(guard);
+        if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
+            return Ok(());
         }
         let e = Error::last_os_error();
         if e.kind() != ErrorKind::Interrupted {
-            return Err(e.into());
+            return Err(e);
         }
+    }
+}
+
+// Drop runs before the local guard fields are released. All readers on this
+// Core share one OFD, so only the last reader may release its kernel lock.
+struct SharedGuard<'a> {
+    core: &'a Core,
+    _local: RwLockReadGuard<'a, ()>,
+}
+impl Drop for SharedGuard<'_> {
+    fn drop(&mut self) {
+        let mut count = self.core.shared_flock_count.lock();
+        *count -= 1;
+        if *count == 0 {
+            flock(&self.core.file, libc::LOCK_UN).expect("unlock shared page map");
+        }
+    }
+}
+struct ExclusiveGuard<'a> {
+    file: &'a File,
+    _local: RwLockWriteGuard<'a, ()>,
+}
+impl Drop for ExclusiveGuard<'_> {
+    fn drop(&mut self) {
+        flock(self.file, libc::LOCK_UN).expect("unlock exclusive page map");
     }
 }
 fn index_size(pages: u32) -> usize {
@@ -140,10 +158,32 @@ struct Core {
     crc: bool,
     writable: bool,
     id: (u64, u64),
+    native_id: (u64, u64),
+    native_size: u64,
+    data_id: (u64, u64),
+    local_lock: RwLock<()>,
+    shared_flock_count: Mutex<usize>,
 }
 struct Batch {
     pages: Vec<(u32, Entry)>,
     bytes: Vec<u8>,
+}
+fn is_zero_page(page: &[u8]) -> bool {
+    let mut words = page.chunks_exact(16);
+    let zero = words.all(|word| {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            use std::arch::aarch64::{vld1q_u8, vmaxvq_u8};
+            // A scalar u128 comparison can compile to two GPR loads on ARM64.
+            // The chunk is exactly 16 bytes and the load permits unaligned input.
+            unsafe { vmaxvq_u8(vld1q_u8(word.as_ptr())) == 0 }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        {
+            u128::from_ne_bytes(word.try_into().unwrap()) == 0
+        }
+    });
+    zero && words.remainder().iter().all(|&b| b == 0)
 }
 impl Batch {
     fn encode(ranges: &[(u64, usize)], input: &[u8], total_pages: u32, crc: bool) -> Result<Self> {
@@ -182,7 +222,7 @@ impl Batch {
                 if crc {
                     e.crc = crc32c::crc32c(page);
                 }
-                if page.iter().any(|&b| b != 0) {
+                if !is_zero_page(page) {
                     let size = unsafe {
                         lz4_sys::LZ4_compress_default(
                             page.as_ptr().cast(),
@@ -208,6 +248,26 @@ impl Batch {
     }
 }
 impl Core {
+    fn lock_shared(&self) -> Result<SharedGuard<'_>> {
+        let local = self.local_lock.read();
+        let mut count = self.shared_flock_count.lock();
+        if *count == 0 {
+            flock(&self.file, libc::LOCK_SH)?;
+        }
+        *count += 1;
+        Ok(SharedGuard {
+            core: self,
+            _local: local,
+        })
+    }
+    fn lock_exclusive(&self) -> Result<ExclusiveGuard<'_>> {
+        let local = self.local_lock.write();
+        flock(&self.file, libc::LOCK_EX)?;
+        Ok(ExclusiveGuard {
+            file: &self.file,
+            _local: local,
+        })
+    }
     fn hdr(&self) -> Header {
         self.index.load(0)
     }
@@ -377,7 +437,7 @@ impl Core {
         Ok(())
     }
     fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
-        let _guard = lock(&self.file, false)?;
+        let _guard = self.lock_shared()?;
         let first = (offset / PAGE as u64) as u32;
         let count = ((offset % PAGE as u64) as usize + len).div_ceil(PAGE);
         let mut result = vec![0; len];
@@ -424,7 +484,7 @@ impl Core {
     // Relocate at most 256 KiB (and 128 pages) per lock hold. Page locations
     // are reselected under the lock so a concurrent overwrite always wins.
     fn collect_some(&self) -> Result<bool> {
-        let _guard = lock(&self.file, true)?;
+        let _guard = self.lock_exclusive()?;
         if self.file.metadata()?.nlink() == 0 {
             return Ok(false);
         }
@@ -514,9 +574,14 @@ impl Core {
     }
 }
 
-type Pending = Mutex<HashMap<(u64, u64), bool>>;
+type Pending = std::sync::Mutex<HashMap<(u64, u64), bool>>;
 static PENDING: OnceLock<Pending> = OnceLock::new();
 static GC_SLOTS: Semaphore = Semaphore::const_new(4);
+
+// A slot serializes cold opens for one path. Removing it also detaches an
+// in-flight open: its caller may finish, but cannot repopulate the cache.
+type WriterSlot = Mutex<Option<Arc<PageUpper>>>;
+static WRITER_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<WriterSlot>>>> = OnceLock::new();
 
 pub struct PageUpper {
     header: LocalFile,
@@ -526,23 +591,101 @@ impl PageUpper {
     pub fn exists(path: &Path) -> bool {
         path.with_extension("page-map").is_file()
     }
+    /// Preserve the VirtualFile handle API; writer handles share the cached Core.
     pub fn open(path: &Path, writer: bool) -> Result<Option<Self>> {
+        if writer {
+            return Ok(Self::open_writer(path)?.map(|upper| Self {
+                header: upper.header.clone_handle(),
+                core: upper.core.clone(),
+            }));
+        }
+        if !crate::packed_upper::memory_upper_path(path) || !Self::exists(path) {
+            return Ok(None);
+        }
+        Self::open_mode(path, false, false, false)
+    }
+    /// The server retains one mapped writer across pauses of the same sandbox.
+    pub fn open_writer(path: &Path) -> Result<Option<Arc<Self>>> {
         if !crate::packed_upper::memory_upper_path(path) {
             return Ok(None);
         }
-        let create = writer && std::env::var("AENV_RC1_MEMORY_STORE").as_deref() == Ok("page-lz4");
+        let create = std::env::var("AENV_RC1_MEMORY_STORE").as_deref() == Ok("page-lz4");
         if !create && !Self::exists(path) {
+            if let Some(parent) = path.parent() {
+                Self::evict_under(parent);
+            }
             return Ok(None);
         }
         let crc = std::env::var("AENV_RC1_PAGE_CRC").as_deref() == Ok("1");
-        Self::open_mode(path, writer, create, crc)
+        // Resolve directory aliases but keep the basename: sidecars are siblings
+        // of the named native file, even if upper.data itself is a symlink.
+        let parent = path.parent().context("missing page upper directory")?;
+        let key = std::fs::canonicalize(parent)?
+            .join(path.file_name().context("missing upper filename")?);
+        let writers = WRITER_CACHE.get_or_init(Default::default);
+        let slot = {
+            let mut cache = writers.lock();
+            if let Some(slot) = cache.get(&key) {
+                slot.clone()
+            } else {
+                cache.retain(|_, slot| {
+                    // An opener or waiter owns the other reference. Never block
+                    // the registry on an unrelated inode's creation flock.
+                    Arc::strong_count(slot) != 1
+                        || slot.try_lock().is_none_or(|stored| {
+                            stored.as_ref().is_some_and(|u| {
+                                u.core.file.metadata().map_or(true, |m| m.nlink() > 0)
+                            })
+                        })
+                });
+                cache.entry(key.clone()).or_default().clone()
+            }
+        };
+        let mut stored = slot.lock();
+        if let Some(upper) = stored.as_ref() {
+            if upper.names_current_files(&key) {
+                return Ok(Some(upper.clone()));
+            }
+        }
+        *stored = None;
+        *stored = Self::open_mode(&key, true, create, crc)?.map(Arc::new);
+        Ok(stored.clone())
+    }
+
+    fn names_current_files(&self, path: &Path) -> bool {
+        let matches = |p: &Path, id| {
+            std::fs::metadata(p).is_ok_and(|m| m.nlink() > 0 && (m.dev(), m.ino()) == id)
+        };
+        std::fs::metadata(path).is_ok_and(|m| {
+            m.nlink() > 0
+                && (m.dev(), m.ino()) == self.core.native_id
+                && m.len() == self.core.native_size
+        }) && matches(&path.with_extension("page-map"), self.core.id)
+            && matches(&path.with_extension("page-data"), self.core.data_id)
+    }
+
+    /// Drop the cache's reference before a sandbox directory is retired.
+    /// Transactions already holding a Core keep their original files alive.
+    pub fn evict_under(dir: &Path) {
+        if let Some(writers) = WRITER_CACHE.get() {
+            let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+            // munmap can shoot down TLBs on other CPUs. Release detached
+            // mappings after unlocking the registry of unrelated sandboxes.
+            let detached: Vec<_> = writers
+                .lock()
+                .extract_if(|path, _| path.starts_with(&resolved))
+                .collect();
+            drop(detached);
+        }
     }
     fn open_mode(path: &Path, writer: bool, create: bool, crc: bool) -> Result<Option<Self>> {
         let native = File::open(path)?;
-        let _creation = lock(&native, create)?;
+        // A private, short-lived OFD holds the creation lock until native drops.
+        flock(&native, if create { libc::LOCK_EX } else { libc::LOCK_SH })?;
         let map_path = path.with_extension("page-map");
         let data_path = path.with_extension("page-data");
-        let size = native.metadata()?.len();
+        let native_stat = native.metadata()?;
+        let size = native_stat.len();
         ensure!(size >= PAGE as u64, "short sparse upper");
         let pages = u32::try_from((size - PAGE as u64).div_ceil(PAGE as u64))?;
         ensure!(pages > 0 && pages < u32::MAX - 3, "unsupported page count");
@@ -552,7 +695,7 @@ impl PageUpper {
                 return Ok(None);
             }
             ensure!(
-                native.metadata()?.blocks() * 512 <= PAGE as u64,
+                native_stat.blocks() * 512 <= PAGE as u64,
                 "cannot convert populated native memory upper"
             );
             let data = OpenOptions::new()
@@ -583,7 +726,7 @@ impl PageUpper {
         }
         let open = |p: &Path| OpenOptions::new().read(true).write(writer).open(p);
         let file = open(&map_path)?;
-        let _guard = lock(&file, false)?;
+        flock(&file, libc::LOCK_SH)?;
         let stat = file.metadata()?;
         ensure!(stat.len() == length as u64, "invalid page map size");
         let index = Mapping::new(&file, length, writer)?;
@@ -597,18 +740,27 @@ impl PageUpper {
                 && h.segments <= pages + 3,
             "invalid page upper header"
         );
-        Ok(Some(Self {
+        let data = open(&data_path)?;
+        let data_stat = data.metadata()?;
+        let upper = Self {
             header: LocalFile::open_ro(path)?,
             core: Arc::new(Core {
                 index,
                 file,
-                data: open(&data_path)?,
+                data,
                 pages,
                 crc: h.crc != 0,
                 writable: writer,
                 id: (stat.dev(), stat.ino()),
+                native_id: (native_stat.dev(), native_stat.ino()),
+                native_size: size,
+                data_id: (data_stat.dev(), data_stat.ino()),
+                local_lock: RwLock::new(()),
+                shared_flock_count: Mutex::new(0),
             }),
-        }))
+        };
+        flock(&upper.core.file, libc::LOCK_UN)?;
+        Ok(Some(upper))
     }
     pub async fn write_ranges(
         &self,
@@ -618,7 +770,7 @@ impl PageUpper {
         let core = self.core.clone();
         tokio::task::spawn_blocking(move || {
             let batch = Batch::encode(&ranges, &buffer, core.pages, core.crc)?;
-            let _guard = lock(&core.file, true)?;
+            let _guard = core.lock_exclusive()?;
             let mut h = core.hdr();
             core.append(batch, &mut h)?;
             Ok(buffer)
@@ -665,13 +817,13 @@ impl PageUpper {
 #[async_trait]
 impl VirtualFile for PageUpper {
     async fn size(&self) -> Result<u64> {
-        self.header.size().await
+        Ok(self.core.native_size)
     }
     async fn write_at(&self, _: u64, _: &[u8]) -> Result<usize> {
         bail!("read-only memory device")
     }
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
-        let size = self.header.size().await?;
+        let size = self.core.native_size;
         if len == 0 || offset >= size {
             return Ok(Bytes::new());
         }
@@ -827,6 +979,201 @@ mod tests {
                 assert_eq!(&Sha256::digest(bytes), hash, "segment {i} page {j}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn page_upper_zero_test_includes_unaligned_words_and_tail() {
+        let mut buf = [0u8; PAGE + 2];
+        for len in [0, 1, 15, 16, 17, PAGE] {
+            assert!(is_zero_page(&buf[1..1 + len]));
+            for i in 0..len {
+                buf[1 + i] = 0x80;
+                assert!(!is_zero_page(&buf[1..1 + len]));
+                buf[1 + i] = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn page_upper_flock_lasts_until_the_last_local_reader() -> Result<()> {
+        const CHILD_PATH: &str = "AENV_TEST_PAGE_UPPER_FLOCK_PATH";
+        const CHILD_STATE: &str = "AENV_TEST_PAGE_UPPER_FLOCK_STATE";
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let file = OpenOptions::new().read(true).write(true).open(path)?;
+            let state = std::env::var(CHILD_STATE)?;
+            for (op, allowed) in [
+                (libc::LOCK_SH, state != "exclusive"),
+                (libc::LOCK_EX, state == "unlocked"),
+            ] {
+                match flock(&file, op | libc::LOCK_NB) {
+                    Ok(()) => {
+                        assert!(allowed, "external process unexpectedly acquired {op}");
+                        flock(&file, libc::LOCK_UN)?;
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => assert!(!allowed),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            return Ok(());
+        }
+
+        let tmp = tempfile::tempdir()?;
+        let path = native(tmp.path(), SEG)?;
+        let upper = PageUpper::open_mode(&path, true, true, false)?.unwrap();
+        let probe = |state| -> Result<()> {
+            let child = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "page_upper::tests::page_upper_flock_lasts_until_the_last_local_reader",
+                ])
+                .env(CHILD_PATH, path.with_extension("page-map"))
+                .env(CHILD_STATE, state)
+                .output()?;
+            assert!(
+                child.status.success(),
+                "{}",
+                String::from_utf8_lossy(&child.stdout)
+            );
+            assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+            Ok(())
+        };
+        let reader1 = upper.core.lock_shared()?;
+        let reader2 = upper.core.lock_shared()?;
+        drop(reader1);
+        assert!(upper.core.local_lock.try_write().is_none());
+        probe("shared")?;
+        drop(reader2);
+        probe("unlocked")?;
+        let writer = upper.core.lock_exclusive()?;
+        probe("exclusive")?;
+        drop(writer);
+        probe("unlocked")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn page_upper_concurrent_reads_writes_and_gc_preserve_page_hashes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = native(tmp.path(), SEG)?;
+        let writer = Arc::new(PageUpper::open_mode(&path, true, true, true)?.unwrap());
+        let other = Arc::new(PageUpper::open_mode(&path, false, false, false)?.unwrap());
+        let images = [random(SEG, 723), random(SEG, 1237)];
+        let hashes = Arc::new(images.each_ref().map(|img| {
+            img.chunks_exact(PAGE)
+                .map(Sha256::digest)
+                .collect::<Vec<_>>()
+        }));
+        for img in &images {
+            writer.write_ranges(vec![(0, SEG)], img.clone()).await?;
+        }
+        let readers = [writer.clone(), writer.clone(), other.clone(), other];
+        let barrier = Arc::new(tokio::sync::Barrier::new(readers.len() + 2));
+        let mut tasks = tokio::task::JoinSet::new();
+        const ROUNDS: usize = 16;
+        for (index, reader) in readers.into_iter().enumerate() {
+            let hashes = hashes.clone();
+            let barrier = barrier.clone();
+            tasks.spawn(async move {
+                for round in 0..ROUNDS {
+                    barrier.wait().await;
+                    let page = (index * 251 + round * 73) % (SEG / PAGE - 64);
+                    let got = reader
+                        .read_at(((page + 1) * PAGE) as u64, 64 * PAGE)
+                        .await?;
+                    assert_eq!(got.len(), 64 * PAGE);
+                    let generation = usize::from(Sha256::digest(&got[..PAGE]) != hashes[0][page]);
+                    for (i, page_bytes) in got.chunks_exact(PAGE).enumerate() {
+                        assert_eq!(Sha256::digest(page_bytes), hashes[generation][page + i]);
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            });
+        }
+        let gc = writer.core.clone();
+        let gc_barrier = barrier.clone();
+        tasks.spawn(async move {
+            for _ in 0..ROUNDS {
+                gc_barrier.wait().await;
+                let worker = gc.clone();
+                tokio::task::spawn_blocking(move || worker.collect_some()).await??;
+            }
+            Ok(())
+        });
+        let w = writer.clone();
+        tasks.spawn(async move {
+            for round in 0..ROUNDS {
+                barrier.wait().await;
+                w.write_ranges(vec![(0, SEG)], images[round % 2].clone())
+                    .await?;
+            }
+            Ok(())
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while let Some(task) = tasks.join_next().await {
+                task??;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert!(writer.core.hdr().punches > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn page_upper_writer_cache_validates_replacement_and_releases_fds() -> Result<()> {
+        fn named_map_fds(id: (u64, u64)) -> Result<usize> {
+            Ok(std::fs::read_dir("/proc/self/fd")?
+                .filter_map(|e| std::fs::metadata(e.ok()?.path()).ok())
+                .filter(|m| (m.dev(), m.ino()) == id)
+                .count())
+        }
+        let tmp = tempfile::tempdir()?;
+        let path = native(tmp.path(), SEG)?;
+        drop(PageUpper::open_mode(&path, true, true, false)?);
+        let a = PageUpper::open_writer(&path)?.unwrap();
+        let id = a.core.id;
+        let b = PageUpper::open_writer(&path)?.unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(
+            &a.core,
+            &PageUpper::open(&path, true)?.unwrap().core
+        ));
+        assert_eq!(named_map_fds(id)?, 1);
+        drop(b);
+
+        // Reuse the same path while the old inode is still linked elsewhere.
+        std::fs::rename(path.parent().unwrap(), tmp.path().join("old"))?;
+        native(tmp.path(), SEG)?;
+        drop(PageUpper::open_mode(&path, true, true, false)?);
+        let replacement = PageUpper::open_writer(&path)?.unwrap();
+        assert_ne!(replacement.core.id, id);
+        drop(a);
+        assert_eq!(named_map_fds(id)?, 0);
+        let id = replacement.core.id;
+        let weak = Arc::downgrade(&replacement);
+        drop(replacement);
+        assert!(weak.upgrade().is_some());
+
+        let neighbor = tempfile::tempdir()?;
+        let other_path = native(neighbor.path(), SEG)?;
+        drop(PageUpper::open_mode(&other_path, true, true, false)?);
+        let other = PageUpper::open_writer(&other_path)?.unwrap();
+        PageUpper::evict_under(tmp.path());
+        assert!(weak.upgrade().is_none());
+        assert_eq!(named_map_fds(id)?, 0);
+        assert!(Arc::ptr_eq(
+            &other,
+            &PageUpper::open_writer(&other_path)?.unwrap()
+        ));
+
+        // An external unlink bypasses evict_under. The next insertion prunes it.
+        let other_id = other.core.id;
+        drop(other);
+        std::fs::remove_dir_all(other_path.parent().unwrap())?;
+        assert_eq!(named_map_fds(other_id)?, 1);
+        drop(PageUpper::open_writer(&path)?.unwrap());
+        assert_eq!(named_map_fds(other_id)?, 0);
+        PageUpper::evict_under(tmp.path());
         Ok(())
     }
 }

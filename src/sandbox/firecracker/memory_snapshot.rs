@@ -336,12 +336,12 @@ struct MemoryCopyRange {
 }
 
 enum TransientUpper {
-    Pages(overlaybd::page_upper::PageUpper),
+    Pages(Arc<overlaybd::page_upper::PageUpper>),
     Packed(overlaybd::packed_upper::PackedUpper),
 }
 impl TransientUpper {
     fn open(path: &Path) -> Result<Option<Self>> {
-        if let Some(p) = overlaybd::page_upper::PageUpper::open(path, true)? {
+        if let Some(p) = overlaybd::page_upper::PageUpper::open_writer(path)? {
             return Ok(Some(Self::Pages(p)));
         }
         Ok(overlaybd::packed_upper::PackedUpper::open(path, true)?.map(Self::Packed))
