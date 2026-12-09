@@ -84,6 +84,98 @@ struct ActiveShared {
     image_config: PathBuf,
     image: Arc<ImageFile>,
     refcount: usize,
+    resume_read_ahead: Option<ResumeReadAhead>,
+}
+
+/// Restores a private memory device's original readahead when its last user releases it.
+struct ResumeReadAhead {
+    path: PathBuf,
+    original_sectors: libc::c_long,
+    sectors_at_start: u64,
+}
+
+impl ResumeReadAhead {
+    const BLKRASET: libc::c_ulong = 0x1262;
+    const BLKRAGET: libc::c_ulong = 0x1263;
+
+    fn configured_sectors(value: Option<&std::ffi::OsStr>) -> Option<libc::c_long> {
+        let value = value?;
+        let sectors = value
+            .to_str()
+            .and_then(|v| v.trim().parse::<libc::c_long>().ok())
+            .filter(|&kib| kib > 0)
+            .and_then(|kib| kib.checked_mul(2));
+        if sectors.is_none() {
+            tracing::warn!(
+                ?value,
+                "ignoring invalid AENV_RESUME_READAHEAD_KIB (expected a positive KiB count)"
+            );
+        }
+        sectors
+    }
+
+    fn sectors_read(path: &Path) -> Option<u64> {
+        let name = path.file_name()?;
+        std::fs::read_to_string(Path::new("/sys/class/block").join(name).join("stat"))
+            .ok()?
+            .split_whitespace()
+            .nth(2)?
+            .parse()
+            .ok()
+    }
+
+    fn apply(path: &Path, target_sectors: Option<libc::c_long>) -> Result<Option<Self>> {
+        let Some(target_sectors) = target_sectors else {
+            return Ok(None);
+        };
+        let device = std::fs::File::open(path)?;
+        let mut original = 0 as libc::c_long;
+        if unsafe { libc::ioctl(device.as_raw_fd(), Self::BLKRAGET, &mut original) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("read original resume readahead");
+        }
+        let guard = Self {
+            path: path.to_path_buf(),
+            original_sectors: original,
+            sectors_at_start: Self::sectors_read(path).context("read resume block counters")?,
+        };
+        if unsafe { libc::ioctl(device.as_raw_fd(), Self::BLKRASET, target_sectors) } < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("set private memory resume readahead");
+        }
+        let mut applied = 0 as libc::c_long;
+        if unsafe { libc::ioctl(device.as_raw_fd(), Self::BLKRAGET, &mut applied) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("read effective resume readahead");
+        }
+        // The block layer rounds the requested window to whole kernel pages.
+        tracing::info!(
+            device = %path.display(),
+            original_kib = original / 2,
+            requested_kib = target_sectors / 2,
+            effective_kib = applied / 2,
+            "private memory resume readahead applied"
+        );
+        Ok(Some(guard))
+    }
+}
+
+impl Drop for ResumeReadAhead {
+    fn drop(&mut self) {
+        let sectors_read =
+            Self::sectors_read(&self.path).map(|end| end.saturating_sub(self.sectors_at_start));
+        let restored = std::fs::File::open(&self.path).and_then(|file| {
+            if unsafe { libc::ioctl(file.as_raw_fd(), Self::BLKRASET, self.original_sectors) } < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+        match restored {
+            Ok(()) => tracing::info!(device = %self.path.display(), sectors_read,
+                                    "private memory resume readahead restored"),
+            Err(error) => tracing::error!(device = %self.path.display(), %error,
+                                          "failed to restore private memory resume readahead"),
+        }
+    }
 }
 
 /// Canonical key for shared-mode devices: (image_config, global_config, upper access).
@@ -203,6 +295,8 @@ struct PoolState {
     features: u64,
     /// How new devices are created.
     new_device: NewDeviceOptions,
+    /// Optional private memory restore window in 512-byte sectors.
+    resume_read_ahead_sectors: Option<libc::c_long>,
     /// Daemon-owned same-size sparse placeholder images, lazily built per device
     /// virtual size. On release the device target is swapped to one of these so
     /// the idle pool stops pinning the released business image.
@@ -230,6 +324,9 @@ impl PoolState {
             config,
             features,
             new_device: NewDeviceOptions::default(),
+            resume_read_ahead_sectors: ResumeReadAhead::configured_sectors(
+                std::env::var_os("AENV_RESUME_READAHEAD_KIB").as_deref(),
+            ),
             placeholders: Mutex::new(HashMap::new()),
             image_service,
             placeholder_dir,
@@ -1875,6 +1972,7 @@ async fn recover_device(
                     image_config,
                     image,
                     refcount,
+                    resume_read_ahead: None,
                 },
             );
         }
@@ -2338,6 +2436,22 @@ async fn acquire_shared(
     let dev_id = dev.dev_id();
     let device_path = dev.device_path().to_path_buf();
 
+    let resume_read_ahead = if read_only_upper
+        && image_config
+            .file_name()
+            .is_some_and(|name| name == "mem_image.json")
+    {
+        match ResumeReadAhead::apply(&device_path, pool.resume_read_ahead_sectors) {
+            Ok(window) => window,
+            Err(error) => {
+                stop_overlaybd_device(ctrl_ring, dev).await;
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+
     if is_reused {
         tracing::info!(dev_id, path = %device_path.display(), "acquired shared overlaybd device (reused)");
     } else {
@@ -2358,6 +2472,7 @@ async fn acquire_shared(
             let refcount = active.refcount;
             drop(entry);
 
+            drop(resume_read_ahead);
             // Do not idle a redundant business-image device.
             drop(image);
             stop_overlaybd_device(ctrl_ring, dev).await;
@@ -2375,6 +2490,7 @@ async fn acquire_shared(
                 image_config: image_config.to_path_buf(),
                 image,
                 refcount: 1,
+                resume_read_ahead,
             });
         }
     }
@@ -2425,6 +2541,7 @@ async fn handle_release_overlaybd(
             pool.shared_by_dev_id.remove(&dev_id);
             if let Some((_, active)) = pool.active_shared.remove(&key) {
                 tracing::info!(dev_id, "releasing shared device (refcount reached 0)");
+                drop(active.resume_read_ahead);
                 idle_released_device(pool, ctrl_ring, dev_id, active.dev, active.image).await;
                 return Ok(DaemonResponse::Released);
             }
@@ -2737,6 +2854,34 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tempfile::TempDir;
+
+    #[test]
+    fn resume_readahead_requires_a_positive_representable_kib_count() {
+        for (value, expected) in [
+            (None, None),
+            (Some(" 256 "), Some(512)),
+            (Some("1"), Some(2)),
+            (Some(""), None),
+            (Some("0"), None),
+            (Some("-1"), None),
+            (Some("256KiB"), None),
+        ] {
+            assert_eq!(
+                ResumeReadAhead::configured_sectors(value.map(std::ffi::OsStr::new)),
+                expected
+            );
+        }
+        let overflow = libc::c_long::MAX.to_string();
+        assert!(ResumeReadAhead::configured_sectors(Some(overflow.as_ref())).is_none());
+    }
+
+    #[test]
+    fn resume_readahead_unset_skips_device_access() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("no-device");
+        assert!(ResumeReadAhead::apply(&missing, None).unwrap().is_none());
+        assert!(ResumeReadAhead::apply(&missing, Some(512)).is_err());
+    }
 
     #[tokio::test]
     async fn cancelled_image_lock_waiter_keeps_active_source_protected() {
