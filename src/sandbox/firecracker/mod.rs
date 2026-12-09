@@ -7,6 +7,7 @@
 mod clear_policy;
 mod config;
 mod connector;
+mod direct_memory_experiment;
 mod factory;
 mod instance;
 mod memory_snapshot;

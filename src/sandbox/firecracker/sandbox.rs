@@ -2007,10 +2007,31 @@ impl FirecrackerSandbox {
 
         // Override the network interface to use the new tap0 in our namespace
         let network_overrides = [("eth0", "tap0")];
+        let direct_plan = if std::env::var_os("AGENTENV_EXPERIMENT_DIRECT_MEMORY").is_some()
+            && !config.pack_recording
+        {
+            match super::direct_memory_experiment::prepare(
+                &config.mem_overlaybd_config.image_config_path,
+                &self.memory_layers,
+                &mem_device_path,
+                self.work_dir.path(),
+                config.mem_virtual_size,
+            )
+            .await
+            {
+                Ok(plan) => plan,
+                Err(error) => {
+                    tracing::warn!(%error, "direct memory experiment using ublk fallback");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         self.fc_instance
             .load_snapshot_file(
                 &vm_state_src,
-                &mem_device_path,
+                direct_plan.as_deref().unwrap_or(&mem_device_path),
                 &network_overrides,
                 false,
                 config.common.track_dirty_pages,
